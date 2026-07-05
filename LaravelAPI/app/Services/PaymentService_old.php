@@ -1,0 +1,149 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\ShippingAddress;
+use App\Models\User;
+use App\Exceptions\InsufficientStockException;
+use App\Models\Product;
+use App\Repositories\CartRepositoryInterface;
+use App\Repositories\OrderItemRepositoryInterface;
+use App\Repositories\OrderRepositoryInterface;
+use App\Repositories\PaymentRepositoryInterface;
+use App\Repositories\ProductRepositoryInterface;
+use App\Repositories\ShippingAddressRepositoryInterface;
+use Carbon\Carbon;
+use Exception;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use PhpParser\Node\Stmt\TryCatch;
+use Throwable;
+
+class PaymentService
+{
+    public PaymentRepositoryInterface $paymentRepository;
+    public ProductRepositoryInterface $productRepository;
+    public CartRepositoryInterface $cartRepository;
+    public OrderRepositoryInterface $orderRepository;
+    public OrderItemRepositoryInterface $orderItemRepository;
+    public ShippingAddressRepositoryInterface $shippingRepository;
+    public RazorpayService $razorpay_service;
+    public function __construct(
+        PaymentRepositoryInterface $paymentRepository,
+        ProductRepositoryInterface $productRepository,
+        CartRepositoryInterface $cartRepository,
+        OrderRepositoryInterface $orderRepository,
+        OrderItemRepositoryInterface $orderItemRepository,
+        ShippingAddressRepositoryInterface $shippingRepository,
+        RazorpayService $razorpay_service
+    ) {
+        $this->paymentRepository = $paymentRepository;
+        $this->productRepository = $productRepository;
+        $this->cartRepository =  $cartRepository;
+        $this->orderRepository = $orderRepository;
+        $this->shippingRepository = $shippingRepository;
+        $this->orderItemRepository = $orderItemRepository;
+        $this->razorpay_service = $razorpay_service;
+    }
+
+
+    public function pay(User $user, ShippingAddress $shipAddress, string $payment_method)
+    {
+        try {
+            // 1. Validate cart
+            $cart = $this->cartRepository->getCartWithItem($user->id);
+            if (!$cart || $cart->items->isEmpty()) {
+                throw new Exception('Cart can\'t be empty!');
+            }
+
+            // 2. Validate shipping address belongs to this user
+            $shippingAddress = $this->shippingRepository->findById($shipAddress->id, $user->id);
+            if (!$shippingAddress) {
+                throw new Exception('Invalid shipping address.');
+            }
+
+            $isOnline = $payment_method === 'online';
+
+            // 3. DB Transaction — lock stock + create order
+            $order = DB::transaction(function () use ($user, $cart, $shippingAddress, $isOnline) {
+
+                // Lock all product rows at once (prevents race condition)
+                $productIds = $cart->items->pluck('product_id')->sort()->values()->toArray();
+                $products = Product::whereIn('id', $productIds)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get()
+                    ->keyBy('id');
+
+                // Check stock while rows are locked
+                foreach ($cart->items as $item) {
+                    $product = $products->get($item->product_id);
+                    if (!$product || $product->stock < $item->quantity) {
+                        throw new InsufficientStockException(
+                            "'{$product?->name}' only has {$product?->stock} left"
+                        );
+                    }
+                }
+
+                // Create order
+                $order = $this->orderRepository->create([
+                    'user_id'          => $user->id,
+                    'shipping_address' => $shippingAddress,
+                    'total_amount'     => $cart->items->sum(fn($i) => $i->price * $i->quantity),
+                    'status'           => 'pending',
+                    'payment_method'   => $isOnline ? 'online' : 'cod',
+                    'created_at'       => Carbon::now(),
+                ]);
+
+                // Snapshot order items
+                foreach ($cart->items as $item) {
+                    $this->orderItemRepository->create([
+                        'order_id'   => $order->id,
+                        'product_id' => $item->product_id,
+                        'quantity'   => $item->quantity,
+                        'price' => $item->price,
+                        'created_at' => Carbon::now()
+                    ]);
+                }
+
+                // COD: deduct stock + clear cart immediately (no webhook needed)
+                if (!$isOnline) {
+                    foreach ($cart->items as $item) {
+                        Product::where('id', $item->product_id)
+                            ->where('stock', '>=', $item->quantity) // safety guard
+                            ->decrement('stock', $item->quantity);
+                    }
+                    $this->cartRepository->clearCart($user->id);
+
+                    // Update order status to confirmed for COD
+                    $order->update(['status' => 'confirmed']);
+
+                    $this->paymentRepository->create([
+                        'order_id' => $order->id,
+                        'amount' => $order->total_amount,
+                        'payment_mode' => 'cod',
+                        'status' => 'pending',
+                    ]);
+                }
+
+                return $order;
+            });
+
+            if ($isOnline) {
+                $amount = $cart->items->sum(fn($i) => $i->price * $i->quantity);
+               $razorpayOrder_resp = $this->razorpay_service->createOrder($order->id, $amount);
+            }
+            return [
+                'type'     => $isOnline ? 'online' : 'cod',
+                'order_id' => $order->id,
+                'status'=> true,
+                'message'  => 'Order placed successfully. Pay on delivery.',
+            ];
+        } catch (Throwable $th) {
+            return [
+                'status'=> false,
+                'message'  => 'Something went wrong! '.$th->getMessage(),
+            ];
+        }
+    }
+}
